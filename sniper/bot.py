@@ -10,6 +10,7 @@ from .config import SETTINGS
 from .market import MarketHub
 from .analysis import analyze
 from .paper import PaperBook
+from .chart import render_candles
 
 log = logging.getLogger(__name__)
 hub = MarketHub(SETTINGS.concurrency)
