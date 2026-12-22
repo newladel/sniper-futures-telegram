@@ -132,6 +132,75 @@ async def detail_cmd(update, context):
         else: await update.effective_message.reply_text(signal_text(s),parse_mode=ParseMode.HTML)
     except Exception as e: await update.effective_message.reply_text(f"Lỗi cặp/sàn: {str(e)[:250]}")
 
+async def chart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update):
+        return
+
+    if len(context.args) < 2:
+        await update.effective_message.reply_text(
+            "Cú pháp: /chart OKX ETH/USDT:USDT 15m\n"
+            "Khung hỗ trợ: 5m, 15m, 1h, 4h.\n"
+            "Mặc định: 15m."
+        )
+        return
+
+    name = context.args[0].upper()
+    symbol = context.args[1]
+    timeframe = context.args[2].lower() if len(context.args) >= 3 else "15m"
+
+    if name not in ("BINANCE", "OKX") or name not in hub.ready:
+        await update.effective_message.reply_text(
+            "Sàn không hợp lệ hoặc chưa kết nối được. "
+            "Chọn BINANCE hoặc OKX."
+        )
+        return
+
+    if timeframe not in ("5m", "15m", "1h", "4h"):
+        await update.effective_message.reply_text(
+            "Khung thời gian hợp lệ: 5m, 15m, 1h, 4h."
+        )
+        return
+
+    status = await update.effective_message.reply_text(
+        "📊 Đang lấy OHLCV thật từ sàn và vẽ biểu đồ..."
+    )
+
+    try:
+        candles = await hub.candles(name, symbol, timeframe, 120)
+
+        if len(candles) < 10:
+            await status.edit_text(
+                f"Không đủ nến đã đóng từ {name} cho {symbol} "
+                f"({timeframe}). Đã nhận {len(candles)} nến. "
+                "Không tạo biểu đồ thay thế."
+            )
+            return
+
+        chart = render_candles(candles, name, symbol, timeframe)
+
+        try:
+            await update.effective_message.reply_photo(
+                photo=chart,
+                caption=(
+                    f"📊 {name} | {symbol}\n"
+                    f"Khung: {timeframe} | "
+                    f"{len(candles)} nến OHLCV đã đóng\n"
+                    "Nguồn: dữ liệu thị trường trực tiếp qua CCXT.\n"
+                    "Biểu đồ tham khảo, không phải lệnh giao dịch."
+                ),
+            )
+        finally:
+            chart.close()
+
+        await status.delete()
+
+    except Exception as e:
+        await status.edit_text(
+            "Không thể tạo biểu đồ từ dữ liệu sàn.\n"
+            f"Lỗi: {str(e)[:250]}\n"
+            "Vui lòng kiểm tra tên sàn, symbol và kết nối."
+        )
+
 async def watch_cmd(update, context):
     global watching
     if not await guard(update): return
@@ -194,7 +263,7 @@ async def start_cmd(update, context):
         "🤖 <b>SNIPER FUTURES TELEGRAM BOT</b>\n"
         "Sàn: Binance USDⓈ-M + OKX USDT Swap\n"
         "Chế độ: Paper Trading, không đặt lệnh thật.\n\n"
-        "/scan — quét thị trường ngay\n/watch — bật canh tự động\n/stopwatch — dừng quét tự động\n/detail BINANCE BTC/USDT:USDT — chi tiết cặp\n/paper on|off — bật/tắt mô phỏng\n/positions — vị thế Paper\n/stats — thống kê\n/history — lịch sử\n/id — xem Chat ID\n/help — hướng dẫn",
+        "/scan — quét thị trường ngay\n/watch — bật canh tự động\n/stopwatch — dừng quét tự động\n/detail BINANCE BTC/USDT:USDT — chi tiết cặp\n/chart OKX ETH/USDT:USDT 15m — biểu đồ nến thật\n/paper on|off — bật/tắt mô phỏng\n/positions — vị thế Paper\n/stats — thống kê\n/history — lịch sử\n/id — xem Chat ID\n/help — hướng dẫn",
         parse_mode=ParseMode.HTML)
 
 async def help_cmd(update, context): await start_cmd(update,context)
@@ -266,7 +335,7 @@ def main():
     if not SETTINGS.token or "PASTE_" in SETTINGS.token:
         raise SystemExit("Thiếu TELEGRAM_BOT_TOKEN. Hãy tạo bot qua @BotFather và điền token trong .env")
     app=(Application.builder().token(SETTINGS.token).post_init(post_init).post_shutdown(post_shutdown).build())
-    handlers=[("start",start_cmd),("help",help_cmd),("scan",scan_cmd),("detail",detail_cmd),
+    handlers=[("start",start_cmd),("help",help_cmd),("scan",scan_cmd),("detail",detail_cmd),("chart",chart_cmd),
               ("watch",watch_cmd),("stopwatch",stopwatch_cmd),("paper",paper_cmd),
               ("positions",positions_cmd),("stats",stats_cmd),("history",history_cmd),
               ("id",id_cmd),("subscribe",subscribe)]
