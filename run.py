@@ -9,7 +9,8 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     handlers=[
         RotatingFileHandler("logs/sniper.log", maxBytes=5_000_000, backupCount=5, encoding="utf-8"),
-        logging.StreamHandler()
+        logging.StreamHandler(),
     ],
 )
-main()
+if __name__ == "__main__":
+    main()
