@@ -1,5 +1,0 @@
-ccxt>=4.4.90,<5
-python-telegram-bot[job-queue]>=21.10,<23
-python-dotenv>=1.0.1,<2
-matplotlib>=3.8,<4
-aiohttp>=3.9,<4
