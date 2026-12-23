@@ -1,103 +1,51 @@
-# SNIPER Futures Telegram Bot — bản Paper Trading
+# SNIPER Futures Telegram Bot v2.0
 
-## Bot làm gì?
-- Quét hợp đồng Binance USDⓈ-M và OKX USDT Swap.
-- Lọc thanh khoản, đọc nến đã đóng, cấu trúc swing HH/HL và LH/LL, BOS/CHoCH, liquidity sweep, mẫu nến và ATR.
-- Đối chiếu 15m + 1h + 4h; dùng nến 5m để xác nhận trigger.
-- Gửi tín hiệu LONG/SHORT chỉ khi vượt bộ lọc SNIPER; nếu chưa đủ điều kiện thì không ép lệnh.
-- Paper Trading lưu SQLite, mô phỏng Entry/SL/TP1/TP2; TP1 chốt 50% và dời SL về Entry.
-- Không có hàm tạo/gửi lệnh thật. Không cần API key sàn.
+Phiên bản nâng cấp đồng bộ hoàn toàn với **Sniper Desk (`tranding_web`)**, bổ sung dữ liệu phái sinh, Volume Profile, biểu đồ tối có chú thích, Backtest và lưu trạng thái bền vững bằng SQLite.
 
-## Cấu trúc
-- `run.py`: khởi chạy bot.
-- `sniper/market.py`: dữ liệu công khai Binance/OKX qua CCXT.
-- `sniper/analysis.py`: bộ phân tích SNIPER Python.
-- `sniper/paper.py`: sổ Paper Trading SQLite.
-- `sniper/bot.py`: Telegram commands + lịch quét.
-- `.env.example`: cấu hình mẫu.
+## Những nâng cấp chính so với bản v1
+- **Lõi phân tích nâng cao (`sniper/analysis.py`)**:
+  - Cấu trúc HH/HL/LH/LL + BOS/CHoCH, Liquidity Sweep (SFP), Market Regime (ATR% + Donchian + Efficiency).
+  - **Volume Delta** (Taker Buy vs Sell thật từ Binance klines).
+  - **Volume Profile** (POC / VAH / VAL + histogram).
+  - **Fibonacci hồi giá** (0.382 / 0.5 / 0.618 / 0.786) & **Vùng Cung/Cầu (BUY/SELL Zone)**.
+  - **Đồng thuận đa khung (MTF)** linh hoạt (`5m`, `15m`, `1h`, `4h`, `1d`) + xác nhận điểm vào khung **5M** đầy đủ.
+  - **Tương quan BTC (Log-returns)** & **Fear & Greed Index (1D)**.
+  - **SL theo cấu trúc swing** & **TP1/TP2 theo cụm thanh khoản / VP** (kèm ước tính giá thanh lý Isolated MMR 0.5%).
+- **Dòng tiền phái sinh (`sniper/market.py`)**: Open Interest (24h & 5m), Funding Rate & xu hướng, Long/Short Account Ratio, Taker Buy/Sell Ratio, Order Book 20 mức (Imbalance & Spread). Hỗ trợ gõ tắt mã coin (`/detail BINANCE BTC 15m`).
+- **Biểu đồ nền tối (`sniper/chart.py`)**: Tự vẽ Volume, vùng Cung/Cầu, POC/VAH/VAL + histogram Volume Profile bên phải, Fibonacci và Entry/SL/TP1/TP2.
+- **Backtest không look-ahead (`sniper/backtest.py`)**: Chạy `/backtest` xuất đầy đủ Winrate, Profit Factor, Expectancy, MFE/MAE, Max Drawdown và **ảnh đường cong lợi nhuận**.
+- **Paper Trading & Lưu trạng thái bền vững (`sniper/paper.py`)**:
+  - Lưu cả `watching`, `paper_on`, `subscribers`, và `daily_alerts` vào SQLite (VPS restart không mất trạng thái, không gửi trùng kèo).
+  - Tính cả **phí taker, trượt giá, funding 8h và kiểm tra thanh lý (Liquidation)**.
+- **Nút bấm tương tác ngay dưới tin nhắn**: `Biểu đồ`, `Dòng tiền`, `Phân tích lại`, `Mở Paper`.
 
-## Cài đặt trên Ubuntu VPS
+## Cài đặt / Cập nhật trên Ubuntu VPS
 ```bash
-sudo apt update
-sudo apt install -y python3 python3-venv python3-pip unzip
-mkdir -p ~/sniper-bot
 cd ~/sniper-bot
-# Upload và giải nén file ZIP vào thư mục này
-python3 -m venv .venv
+# Giải nén file ZIP mới đè lên thư mục code (giữ nguyên file .env và data/sniper.db của bạn!)
 source .venv/bin/activate
-pip install --upgrade pip
 pip install -r requirements.txt
-cp .env.example .env
-nano .env
-```
-Tạo bot Telegram:
-1. Trong Telegram tìm `@BotFather`.
-2. Gửi `/newbot`, đặt tên và username.
-3. Copy token BotFather trả về vào `TELEGRAM_BOT_TOKEN` trong `.env`.
-4. Chưa điền `TELEGRAM_ALLOWED_CHAT_ID` ở lần đầu. Chạy bot, mở bot của bạn, nhấn Start và gửi `/id`.
-5. Dừng bot, dán ID vào `TELEGRAM_ALLOWED_CHAT_ID`, lưu `.env`, chạy lại. Đây là bước khóa bot riêng tư.
-
-Chạy thử:
-```bash
-source .venv/bin/activate
 python run.py
 ```
-Mở Telegram gửi `/start`, sau đó `/scan`.
-
-## Chạy 24/7 bằng systemd
-Đổi `YOUR_LINUX_USER` và đường dẫn cho đúng:
+Nếu chạy bằng `systemd`:
 ```bash
-sudo nano /etc/systemd/system/sniper-telegram.service
-```
-Dán:
-```ini
-[Unit]
-Description=SNIPER Futures Telegram Paper Bot
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=YOUR_LINUX_USER
-WorkingDirectory=/home/YOUR_LINUX_USER/sniper-bot
-ExecStart=/home/YOUR_LINUX_USER/sniper-bot/.venv/bin/python /home/YOUR_LINUX_USER/sniper-bot/run.py
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-Sau đó:
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now sniper-telegram
-sudo systemctl status sniper-telegram
+sudo systemctl restart sniper-telegram
 journalctl -u sniper-telegram -f
 ```
 
-## Lệnh Telegram
-- `/start` — menu.
-- `/scan` — quét ngay.
-- `/watch` — bật canh cơ hội mới và tự đăng ký chat nhận tín hiệu; lịch quét mỗi 5 phút.
-- `/stopwatch` — dừng quét tự động.
-- `/detail BINANCE BTC/USDT:USDT` — phân tích một hợp đồng.
-- `/paper on` hoặc `/paper off` — bật/tắt mô phỏng.
-- `/positions` — vị thế Paper đang mở.
-- `/stats` — thống kê PnL, win/loss.
-- `/history` — 10 giao dịch gần nhất.
-- `/id` — lấy Chat ID để khóa bot.
-
-## Thiết lập mặc định
-- Top 35 hợp đồng mỗi sàn, volume 24h tối thiểu 5 triệu USDT.
-- Quét mỗi 300 giây.
-- Mỗi ngày tối đa 3 cảnh báo mới.
-- Paper balance 1,000 USDT, rủi ro mô phỏng 1% số dư/vị thế.
-- Tối đa 5 vị thế Paper.
-- Nến đang chạy bị loại; chỉ dùng nến đã đóng.
-
-## Lưu ý quan trọng
-1. `quality >= 70` là điểm xếp hạng theo công thức, KHÔNG phải xác suất thắng 70%.
-2. Đây là bản Python port theo nguyên tắc và các ngưỡng SNIPER trong HTML, không phải bản sao byte-for-byte của toàn bộ JavaScript. Các phần phức tạp như volume profile, order-book microstructure, BTC correlation và taker-flow/OI chưa được chuyển hết; funding được đọc nếu sàn hỗ trợ.
-3. Paper Trading dùng polling giá khoảng 60 giây nên không mô phỏng chính xác thứ tự chạm SL/TP trong cùng một nến; hệ thống ưu tiên SL trước để thận trọng. Chưa tính funding thực tế.
-4. Chạy paper tối thiểu vài tuần, đối chiếu lịch sử, phí, trượt giá và drawdown trước khi cân nhắc bất cứ quyết định nào khác. Không có chiến lược “ăn chắc”.
-5. Token Telegram là bí mật. Không gửi token cho người khác, không commit `.env` lên GitHub.
+## Danh sách lệnh Telegram
+- `/scan [tf]` — Quét Binance + OKX (vd: `/scan 15m`, `/scan 1h`)
+- `/detail BINANCE BTC 15m` — Phân tích chi tiết + đính kèm chart tối
+- `/chart OKX ETH 15m` — Vẽ chart nến thật + VP/Fib/Cung-Cầu/Entry-SL-TP
+- `/flow BINANCE BTC` — Xem dòng tiền OI, Funding, L/S, Taker, Order Book
+- `/backtest BINANCE BTC 15m 1200` — Chạy backtest + biểu đồ Equity Curve
+- `/risk 1000 1 5 95000 93500 long` — Tính khối lượng, ký quỹ, thanh lý & thang R
+- `/watch` / `/stopwatch` — Bật/tắt canh tự động 5 phút
+- `/paper on` / `/paper off` — Bật/tắt Paper Trading tự động
+- `/open BINANCE BTC long 95000 93500 97250 99000 5` — Mở lệnh Paper thủ công
+- `/positions` — Xem vị thế mở kèm PnL tạm tính theo giá hiện tại
+- `/close ID` — Đóng vị thế Paper theo giá thị trường
+- `/stats` — Thống kê + biểu đồ đường cong vốn USDT
+- `/history [số]` — Lịch sử giao dịch đóng
+- `/paperreset [vốn]` — Đặt lại sổ Paper Trading
+- `/id` — Lấy Chat ID khóa bot
