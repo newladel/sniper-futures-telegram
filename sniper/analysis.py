@@ -1,211 +1,220 @@
-from dataclasses import dataclass, asdict
-from typing import Optional
-import math
+t[Dict[str, Any]]] = None,
+    bars_5m: Optional[List[Dict[str, Any]]] = None,
+    tf2_name: Optional[str] = None,
+    tf3_name: Optional[str] = None,
+    flow: Optional[Dict[str, Any]] = None,
+    btc_bars: Optional[List[Dict[str, Any]]] = None,
+    fng: Optional[Dict[str, Any]] = None,
+    quote_volume: float = 0.0,
+    leverage: int = 3,
+    allow_wait: bool = True,
+) -> Optional[Signal]:
+    if len(bars_main) < 130:
+        return None
+    atr_arr = atr_series(bars_main, 14)
+    av = last_valid(atr_arr)
+    if not av or av <= 0:
+        return None
 
-@dataclass
-class Signal:
-    exchange: str
-    symbol: str
-    side: str
-    quality: int
-    score: float
-    entry: float
-    sl: float
-    tp1: float
-    tp2: float
-    risk: float
-    atr_pct: float
-    aligned: int
-    frames: int
-    regime: str
-    structure: str
-    sweep: str
-    candle: str
-    funding: Optional[float]
-    ready: bool
-    reason: str
-    candle_time: int
+    mtf2 = structure_score(bars_mtf2) if bars_mtf2 and len(bars_mtf2) >= 120 else None
+    mtf3 = structure_score(bars_mtf3) if bars_mtf3 and len(bars_mtf3) >= 120 else None
 
-    def to_dict(self): return asdict(self)
+    btc_corr = None
+    if btc_bars and len(btc_bars) >= 130 and symbol not in ("BTC/USDT:USDT", "BTCUSDT", "BTC-USDT-SWAP"):
+        bmap = {b["time"]: b["close"] for b in btc_bars}
+        ab, aa = [], []
+        for b in bars_main[-100:]:
+            bp = bmap.get(b["time"])
+            if bp is not None:
+                ab.append(bp)
+                aa.append(b["close"])
+        if len(ab) >= 30:
+            btc_corr = {"corr": pearson(log_returns(ab), log_returns(aa)), "btc_score": structure_score(btc_bars)["score"]}
 
-def _ema(values, period):
-    if len(values) < period: return None
-    k = 2 / (period + 1)
-    v = sum(values[:period]) / period
-    for x in values[period:]: v = x * k + v * (1-k)
-    return v
+    fng_score = (fng.get("score") or 0.0) if (fng and timeframe in ("1h", "4h", "1d")) else 0.0
+    ev = evaluate_core_signal_at(
+        bars_main,
+        len(bars_main) - 1,
+        atr_arr,
+        tf=timeframe,
+        mtf2=mtf2,
+        mtf3=mtf3,
+        flow=flow,
+        btc_corr=btc_corr,
+        fng_score=fng_score,
+        require_mtf=True,
+    )
+    if not ev["valid"]:
+        return None
 
-def _atr(bars, period=14):
-    if len(bars) < period + 1: return None
-    trs = []
-    for i in range(1, len(bars)):
-        b, p = bars[i], bars[i-1]
-        trs.append(max(b["high"]-b["low"], abs(b["high"]-p["close"]), abs(b["low"]-p["close"])))
-    if len(trs) < period: return None
-    v = sum(trs[:period]) / period
-    for x in trs[period:]: v = (v*(period-1)+x)/period
-    return v
+    clamped = ev["clamped"]
+    direction = ev["direction"]
+    bias_dir = direction if direction != 0 else (1 if clamped >= 0 else -1)
+    side = "LONG" if direction > 0 else ("SHORT" if direction < 0 else "WAIT")
+    if side == "WAIT" and not allow_wait:
+        return None
 
-def _pivots(bars, left=3, right=3):
-    highs, lows = [], []
-    for i in range(left, len(bars)-right):
-        h, l = bars[i]["high"], bars[i]["low"]
-        if all(h > bars[j]["high"] for j in range(i-left, i)) and all(h >= bars[j]["high"] for j in range(i+1, i+right+1)):
-            highs.append((i, h))
-        if all(l < bars[j]["low"] for j in range(i-left, i)) and all(l <= bars[j]["low"] for j in range(i+1, i+right+1)):
-            lows.append((i, l))
-    return highs, lows
+    entry = bars_main[-1]["close"]
+    sl, risk, sl_basis = compute_realistic_stop_loss(bias_dir, entry, bars_main, av, ev["reg"])
+    tp1, tp1_src, tp2, tp2_src = build_structural_targets(bias_dir, entry, risk, bars_main, av, ev["vp"])
+    sl_pct = risk / entry * 100
+    rr1 = abs(tp1 - entry) / risk if risk > 0 else 0.0
+    rr2 = abs(tp2 - entry) / risk if risk > 0 else 0.0
+    liq_3x = estimate_liquidation_price(bias_dir, entry, leverage, 0.005)
+    zones = entry_zones(bias_dir, entry, bars_main)
+    fib = fibonacci_context(bars_main, bias_dir)
 
-def _structure(bars):
-    if len(bars) < 120: return 0.0, "unknown", None, None, "Thiếu 120 nến"
-    hs, ls = _pivots(bars[-120:], 4, 4)
-    if len(hs) < 2 or len(ls) < 2:
-        return 0.0, "unknown", None, None, "Chưa đủ swing pivot"
-    h0, h1 = hs[-2][1], hs[-1][1]
-    l0, l1 = ls[-2][1], ls[-1][1]
-    close = bars[-1]["close"]
-    if h1 > h0 and l1 > l0:
-        return (2.4 if close > h1 else 1.9), "trend-up", h1, l1, "HH + HL" + (" + BOS tăng" if close > h1 else "")
-    if h1 < h0 and l1 < l0:
-        return (-2.4 if close < l1 else -1.9), "trend-down", h1, l1, "LH + LL" + (" + BOS giảm" if close < l1 else "")
-    if close > h1: return 1.1, "trend-up", h1, l1, "CHoCH / phá đỉnh swing"
-    if close < l1: return -1.1, "trend-down", h1, l1, "CHoCH / thủng đáy swing"
-    return 0.0, "range", h1, l1, "Sideway / tích lũy"
+    last_swing = ev["base"]["last_low"] if bias_dir == 1 else ev["base"]["last_high"]
+    c5_ok, c5_label, c5_reason = evaluate_5m_confirmation(
+        bars_5m if bars_5m is not None else [], "LONG" if bias_dir == 1 else "SHORT", last_swing
+    )
 
-def _sweep(bars):
-    if len(bars) < 35: return 0.0, "Không có sweep rõ"
-    hs, ls = _pivots(bars[-60:-1], 3, 3)
-    cur, prev = bars[-1], bars[-2]
-    body = abs(cur["close"] - cur["open"])
-    low, high = (ls[-1][1] if ls else None), (hs[-1][1] if hs else None)
-    if low is not None and cur["low"] < low < cur["close"]:
-        wick = min(cur["open"], cur["close"]) - cur["low"]
-        if wick > body * .8 and cur["close"] >= prev["low"]:
-            return 1.15, "Sweep đáy + rút chân"
-    if high is not None and cur["high"] > high > cur["close"]:
-        wick = cur["high"] - max(cur["open"], cur["close"])
-        if wick > body * .8 and cur["close"] <= prev["high"]:
-            return -1.15, "Sweep đỉnh + từ chối"
-    return 0.0, "Chưa ghi nhận sweep"
+    frames_n = len(ev["valid_frames"])
+    aligned = ev["aligned"]
+    mtf_ratio = aligned / frames_n if frames_n else 0.0
+    atr_pct = ev["reg"]["atr_pct"]
+    liq_pts = min(15.0, max(0.0, math.log10(max(1.0, (quote_volume or 5_000_000) / 1_000_000)) * 5.0))
+    quality = int(round(max(0.0, min(100.0, min(45.0, abs(clamped) * 7.5) + mtf_ratio * 25.0 + liq_pts + (10.0 if 0.2 <= atr_pct <= 5.0 else 0.0)))))
 
-def _regime(bars, atr):
-    close = bars[-1]["close"]
-    atr_pct = atr / close * 100 if close else 0
-    window = bars[-20:]
-    hi, lo = max(x["high"] for x in window), min(x["low"] for x in window)
-    net = window[-1]["close"] - window[0]["close"]
-    path = sum(abs(window[i]["close"]-window[i-1]["close"]) for i in range(1, len(window)))
-    efficiency = abs(net)/path if path else 0
-    slope_pct = net/window[0]["close"]*100 if window[0]["close"] else 0
-    if efficiency >= .32 and abs(slope_pct) > .8 and atr_pct > .3:
-        regime = "trend-up" if net > 0 else "trend-down"
-    elif (hi-lo)/close*100 < max(1.4, atr_pct*3.2):
-        regime = "squeeze"
-    else: regime = "range"
-    return regime, atr_pct
+    taker5 = flow.get("taker_ratio_5m") if flow else None
+    flow_conflict = bool(
+        direction != 0 and taker5 is not None and ((direction > 0 and taker5 < 0.85) or (direction < 0 and taker5 > 1.15))
+    )
+    if flow:
+        completeness = sum(1 for k in ("oi_change_5m", "taker_ratio_5m", "funding") if flow.get(k) is not None)
+        quality = min(100, quality + completeness * 2 + (3 if abs(flow.get("score") or 0) > 0.25 else 0))
 
-def _candle_pattern(bars):
-    a, b = bars[-2], bars[-1]
-    body = abs(b["close"]-b["open"])
-    upper = b["high"]-max(b["close"], b["open"])
-    lower = min(b["close"], b["open"])-b["low"]
-    rng = b["high"]-b["low"]
-    if a["close"] < a["open"] and b["close"] > b["open"] and b["close"] > a["open"] and b["open"] < a["close"]:
-        return 1, "Bullish Engulfing"
-    if a["close"] > a["open"] and b["close"] < b["open"] and b["close"] < a["open"] and b["open"] > a["close"]:
-        return -1, "Bearish Engulfing"
-    if rng > 0 and lower > body*2 and upper < body*.6: return 1, "Hammer / Pinbar đáy"
-    if rng > 0 and upper > body*2 and lower < body*.6: return -1, "Shooting Star / Pinbar đỉnh"
-    return 0, "Không có mẫu nến nổi bật"
+    frames_agree = frames_n >= 2 and aligned == frames_n
+    regime_ok = ev["reg"]["type"] not in ("range", "squeeze", "unknown") or abs(ev["base"]["sweep_score"]) > 0
+    vol_ok = 0.15 <= atr_pct <= 3.5
+    reward_ok = rr1 >= 1.5
+    ready = bool(
+        side != "WAIT"
+        and quality >= 70
+        and frames_agree
+        and vol_ok
+        and regime_ok
+        and c5_ok
+        and not flow_conflict
+        and reward_ok
+        and not ev["low_atr_block"]
+    )
 
-def _frame_score(bars):
-    structure, regime, sh, sl, detail = _structure(bars)
-    if len(bars) < 120: return None
-    atr = _atr(bars)
-    if not atr or not bars[-1]["close"]: return None
-    sw, sw_detail = _sweep(bars)
-    if regime in ("range", "squeeze") and sw == 0: structure *= .65
-    return {"score": structure+sw, "regime": regime, "atr": atr,
-            "atr_pct": atr/bars[-1]["close"]*100, "structure": detail,
-            "sweep": sw_detail, "sweep_score": sw, "swing_high": sh, "swing_low": sl}
+    reasons = []
+    if side == "WAIT":
+        reasons.append(f"điểm {clamped:+.2f} chưa đạt ngưỡng ±{ev['min_thresh']:.1f}")
+    if ev["low_atr_block"]:
+        reasons.append("ATR% quá thấp (<0.12%)")
+    if not frames_agree:
+        reasons.append(f"MTF chưa đồng thuận ({aligned}/{frames_n})")
+    if not vol_ok:
+        reasons.append(f"ATR {atr_pct:.2f}% ngoài 0.15–3.5%")
+    if not regime_ok:
+        reasons.append("sideway/nén chưa sweep")
+    if flow_conflict:
+        reasons.append(f"Taker 5m ({taker5:.2f}) ngược hướng")
+    if not c5_ok:
+        reasons.append(c5_reason)
+    if not reward_ok:
+        reasons.append(f"TP1 chỉ đạt {rr1:.2f}R (<1.5R)")
+    if quality < 70:
+        reasons.append(f"điểm xếp hạng {quality} < 70")
 
-def _entry_confirm(bars, side, swing):
-    if len(bars) < 30: return False, "Thiếu dữ liệu 5M"
-    b, p = bars[-1], bars[-2]
-    body = abs(b["close"]-b["open"])
-    rng = b["high"]-b["low"]
-    if side == "LONG":
-        breakout = b["close"] > p["high"] and b["close"] > b["open"]
-        sweep = swing is not None and b["low"] < swing < b["close"] and min(b["open"],b["close"])-b["low"] > body*.8
-        return (breakout or sweep), ("5M đóng nến phá đỉnh" if breakout else "5M sweep đáy xác nhận" if sweep else "Chưa có nến 5M xác nhận")
-    breakout = b["close"] < p["low"] and b["close"] < b["open"]
-    sweep = swing is not None and b["high"] > swing > b["close"] and b["high"]-max(b["open"],b["close"]) > body*.8
-    return (breakout or sweep), ("5M đóng nến phá đáy" if breakout else "5M sweep đỉnh xác nhận" if sweep else "Chưa có nến 5M xác nhận")
+    mtf_details = [{"tf": timeframe, "score": ev["base"]["score"], "regime": ev["reg"]["type"], "detail": ev["base"]["detail"]}]
+    if mtf2 and tf2_name:
+        mtf_details.append({"tf": tf2_name, "score": mtf2["score"], "regime": mtf2["regime"]["type"], "detail": mtf2["detail"]})
+    if mtf3 and tf3_name:
+        mtf_details.append({"tf": tf3_name, "score": mtf3["score"], "regime": mtf3["regime"]["type"], "detail": mtf3["detail"]})
 
-def analyze(exchange, symbol, bars_by_tf, funding=None):
-    main, mid, high, trigger = (bars_by_tf.get(t, []) for t in ("15m","1h","4h","5m"))
-    frames = [_frame_score(x) for x in (main, mid, high)]
-    valid = [x for x in frames if x]
-    if len(valid) < 2: return None
-    base, m2, m3 = frames
-    if not base: return None
-    score = base["score"]*.75
-    if m2: score += m2["score"]*.55
-    if m3: score += m3["score"]*.35
-    signs = [1 if x["score"]>0 else -1 for x in valid if abs(x["score"]) >= .4]
-    if len(signs)>=2 and min(signs)<0<max(signs): score *= .7
-    # Volume weight (same intent as the HTML scanner)
-    if len(main) >= 21:
-        avg = sum(x["volume"] for x in main[-21:-1])/20
-        ratio = main[-1]["volume"]/avg if avg else 1
-        vw = .65 if ratio < .5 else .85 if ratio < .8 else 1.25 if ratio > 1.8 else 1.12 if ratio > 1.3 else 1
-        score *= (.8 + vw*.2)
-    pat_dir, pat = _candle_pattern(main)
-    score += pat_dir*.35
-    direction = 1 if score >= 1.4 else -1 if score <= -1.4 else 0
-    aligned = sum(1 for x in valid if direction and (1 if x["score"]>0 else -1)==direction)
-    frames_n = len(valid)
-    side = "LONG" if direction>0 else "SHORT" if direction<0 else "WAIT"
-    if side == "WAIT": return None
+    pats = ", ".join(p["name"] for p in ev["patterns"]) if ev["patterns"] else "Không có mẫu nến nổi bật"
 
-    # Optional funding adjustment; unavailable data never fabricates a value.
-    flow_adj, flow_conflict = 0.0, False
-    if funding is not None:
-        fp = funding*100
-        if direction>0 and fp > .05: flow_adj -= .25
-        elif direction<0 and fp < -.05: flow_adj -= .25
-        elif (direction>0 and fp < -.02) or (direction<0 and fp > .02): flow_adj += .10
-        score += flow_adj
+    return Signal(
+        exchange=exchange,
+        symbol=symbol,
+        timeframe=timeframe,
+        side=side,
+        quality=quality,
+        score=round(clamped, 3),
+        entry=entry,
+        sl=sl,
+        tp1=tp1,
+        tp2=tp2,
+        risk=risk,
+        sl_pct=sl_pct,
+        rr1=rr1,
+        rr2=rr2,
+        liq_3x=liq_3x,
+        atr_pct=atr_pct,
+        aligned=aligned,
+        frames=frames_n,
+        regime=ev["reg"]["type"],
+        efficiency=ev["reg"]["efficiency"],
+        structure=ev["base"]["detail"],
+        sweep=ev["base"]["sweep_detail"],
+        candle=pats,
+        funding=flow.get("funding") if flow else None,
+        ready=ready,
+        reason="Đủ điều kiện SNIPER" if ready else " · ".join(reasons),
+        candle_time=bars_main[-1]["time"],
+        sl_basis=sl_basis,
+        tp1_source=tp1_src,
+        tp2_source=tp2_src,
+        confirm_5m_label=c5_label,
+        confirm_5m_ok=c5_ok,
+        confirm_5m_reason=c5_reason,
+        zones=zones,
+        vp=ev["vp"],
+        vd=ev["vd"],
+        fib=fib,
+        btc_corr=btc_corr,
+        fng=fng,
+        flow=flow,
+        mtf_details=mtf_details,
+        breakdown=ev["breakdown"],
+        min_thresh=ev["min_thresh"],
+        low_atr_block=ev["low_atr_block"],
+        quote_volume=quote_volume,
+    )
 
-    entry = main[-1]["close"]
-    atr = _atr(trigger, 14) if len(trigger)>=30 else None
-    if not atr: return None
-    atr_pct = atr/entry*100
-    risk = max(atr*1.2, entry*.0015)
-    sl = entry-risk if direction>0 else entry+risk
-    tp1 = entry + direction*risk*1.5
-    tp2 = entry + direction*risk*2.5
-    swing = base["swing_low"] if direction>0 else base["swing_high"]
-    confirmed, confirm_note = _entry_confirm(trigger, side, swing)
-    regime = base["regime"]
-    regime_ok = regime not in ("range","squeeze","unknown") or abs(base["sweep_score"])>0
-    flow_conflict = False
-    frames_agree = frames_n>=2 and aligned==frames_n
-    vol_ok = .15 <= atr_pct <= 3.5
-    plan_r = abs(tp1-entry)/risk if risk else 0
-    liquidity_pts = min(15, max(0, math.log10(max(1, 5))*5))
-    quality_base = min(45, abs(score)*7.5)
-    mtf_ratio = aligned/frames_n if frames_n else 0
-    quality = round(max(0,min(100,quality_base+mtf_ratio*25+liquidity_pts+(10 if .2<=atr_pct<=5 else 0))))
-    ready = (frames_agree and vol_ok and regime_ok and confirmed and not flow_conflict and plan_r>=1.5 and quality>=70)
-    reasons=[]
-    if not frames_agree: reasons.append(f"MTF chưa đồng thuận hoàn toàn ({aligned}/{frames_n})")
-    if not vol_ok: reasons.append("ATR% ngoài ngưỡng 0.15–3.5")
-    if not regime_ok: reasons.append("Đi ngang/nén, chưa có sweep xác nhận")
-    if not confirmed: reasons.append(confirm_note)
-    if quality<70: reasons.append("Điểm xếp hạng dưới 70")
-    if flow_conflict: reasons.append("Taker flow xung đột")
-    return Signal(exchange, symbol, side, quality, round(score,3), entry, sl, tp1, tp2,
-                  risk, atr_pct, aligned, frames_n, regime, base["structure"],
-                  base["sweep"], pat, funding, ready,
-                  "Đủ điều kiện SNIPER" if ready else " · ".join(reasons), main[-1]["time"])
+
+def calculate_risk(
+    capital: float,
+    risk_pct: float,
+    lev: float,
+    entry: float,
+    stop: float,
+    side: str,
+    fee_rate: float = 0.0005,
+    slip_rate: float = 0.0002,
+) -> Dict[str, Any]:
+    s = side.upper()
+    if capital <= 0 or risk_pct <= 0 or lev < 1 or entry <= 0 or stop <= 0:
+        return {"error": "Thông số phải lớn hơn 0 (đòn bẩy ≥ 1)."}
+    if s == "LONG" and stop >= entry:
+        return {"error": "Với LONG, Stop Loss phải thấp hơn Entry."}
+    if s == "SHORT" and stop <= entry:
+        return {"error": "Với SHORT, Stop Loss phải cao hơn Entry."}
+    direction = 1 if s == "LONG" else -1
+    dist = abs(entry - stop)
+    cost_per_unit = entry * (fee_rate * 2 + slip_rate * 2)
+    risk_budget = capital * risk_pct / 100.0
+    qty = risk_budget / (dist + cost_per_unit)
+    notional = qty * entry
+    margin = notional / lev
+    liq = estimate_liquidation_price(s, entry, lev, 0.005)
+    liq_before_sl = (liq >= stop) if s == "LONG" else (liq <= stop)
+    targets = [(r, entry + direction * dist * r, qty * dist * r - qty * cost_per_unit) for r in (1.0, 1.5, 2.0, 2.5, 3.0)]
+    return {
+        "error": None,
+        "side": s,
+        "qty": qty,
+        "notional": notional,
+        "margin": margin,
+        "margin_pct": margin / capital * 100,
+        "risk_budget": risk_budget,
+        "sl_pct": dist / entry * 100,
+        "fee_usd": qty * cost_per_unit,
+        "liq_price": liq,
+        "liq_before_sl": liq_before_sl,
+        "targets": targets,
+    }
